@@ -1,0 +1,492 @@
+#!/bin/bash
+# ubertooth-menu - Simple interactive TUI menu for common Ubertooth tools
+# Launched from the Kali applications menu. Uses whiptail for a clean UI.
+# After you Quit, you are dropped back to a normal shell in the same terminal.
+
+set -o pipefail
+
+SCRIPT_NAME="ubertooth-menu"
+VERSION="1.0"
+
+have_whiptail=false
+if command -v whiptail >/dev/null 2>&1; then
+    have_whiptail=true
+fi
+
+# Colors for plain output (when whiptail not used or for headers)
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m' # No Color
+
+pause() {
+    echo
+    read -r -p "Press [Enter] to return to the menu..." _
+}
+
+run_cmd() {
+    # Run a command, show what was run, then pause
+    local cmd=("$@")
+    echo -e "${BLUE}Running: ${cmd[*]}${NC}"
+    echo "────────────────────────────────────────────────────────────"
+    "${cmd[@]}"
+    local exit_code=$?
+    echo "────────────────────────────────────────────────────────────"
+    if [ $exit_code -eq 0 ]; then
+        echo -e "${GREEN}[Command finished successfully]${NC}"
+    else
+        echo -e "${RED}[Command exited with status $exit_code]${NC}"
+    fi
+    pause
+}
+
+run_long() {
+    # For long-running / interactive captures (user will Ctrl-C)
+    local cmd=("$@")
+    echo -e "${YELLOW}Starting: ${cmd[*]}${NC}"
+    echo "Press Ctrl-C to stop and return to the menu."
+    echo "────────────────────────────────────────────────────────────"
+    "${cmd[@]}"
+    local exit_code=$?
+    echo "────────────────────────────────────────────────────────────"
+    if [ $exit_code -eq 130 ]; then
+        echo -e "${YELLOW}[Interrupted by user (Ctrl-C)]${NC}"
+    elif [ $exit_code -eq 0 ]; then
+        echo -e "${GREEN}[Finished]${NC}"
+    else
+        echo -e "${RED}[Exited with status $exit_code]${NC}"
+    fi
+    pause
+}
+
+get_device_count() {
+    ubertooth-util -N 2>/dev/null || echo "0 (none or error)"
+}
+
+show_status_plain() {
+    echo -e "${BLUE}=== Ubertooth Device Status ===${NC}"
+    echo "Devices detected: $(get_device_count)"
+    ubertooth-util -v 2>&1 || true
+    ubertooth-util -V 2>&1 || true
+    echo
+}
+
+# --- Whiptail based UI ---
+
+main_menu_whiptail() {
+    while true; do
+        local devcount
+        devcount=$(get_device_count)
+
+        local choice
+        choice=$(whiptail --title "Ubertooth Menu v${VERSION}  (devices: ${devcount})" \
+            --menu "Choose an action (use arrows + Enter, or type the letter)" 26 78 16 \
+            "prepare"  "PREPARE: Reset + activate exclusive USB (Sniffer Mgr) + up hci adapters (do this after plugging in)" \
+            "status"   "Show detailed device status + firmware" \
+            "identify" "Identify device (blink all LEDs)" \
+            "reset"    "Reset the Ubertooth device" \
+            "" "" \
+            "scan"     "Classic Bluetooth scan (ubertooth-scan)" \
+            "ble-adv"  "BLE - listen to advertisements only" \
+            "ble-follow" "BLE - follow connection(s)" \
+            "classic-rx" "Classic RX / piconet survey (ubertooth-rx)" \
+            "" "" \
+            "capture"  "Capture packets to PCAP file (BLE or Classic)" \
+            "specan"   "Spectrum analyzer (text / gnuplot mode)" \
+            "ledspec"  "LED spectrum analyzer (quick, on device LEDs)" \
+            "afh"      "Detect AFH channel map for a piconet" \
+            "" "" \
+            "gui-fix"  "Install missing packages for GUI spectrum (specan-ui)" \
+            "custom"   "Run a custom ubertooth command (advanced)" \
+            "quit"     "Quit this menu (return to normal shell)" \
+            3>&1 1>&2 2>&3)
+
+        # User pressed Cancel or ESC
+        if [ $? -ne 0 ] || [ -z "$choice" ]; then
+            choice="quit"
+        fi
+
+        case "$choice" in
+            prepare)
+                echo "=== Preparing Ubertooth One ==="
+                echo "1. Resetting dongle..."
+                ubertooth-util -r 2>&1 || true
+                echo
+                echo "2. Device status:"
+                ubertooth-util -N -v 2>&1 || true
+                echo
+                echo "3. Activating exclusive Ubertooth mode (unbinds kernel drivers)..."
+                MGR=""; for cand in /home/will/bin/sniffer-usb-manager/launch.sh $(command -v sniffer-usb-manager 2>/dev/null || true) /usr/local/bin/sniffer-usb-manager; do if [ -x "$cand" ] || [ -x "$(dirname "$cand" 2>/dev/null)/launch.sh" ]; then MGR="$cand"; break; fi; done
+                if [ -n "$MGR" ]; then
+                    (cd "$(dirname "$MGR" 2>/dev/null || echo .)" && ./launch.sh --ubertooth) 2>&1 || "$MGR" --ubertooth 2>&1 || true
+                else
+                    echo "Sniffer USB Manager not found — launch it from the desktop/Kali menu and click Activate Ubertooth One."
+                fi
+                echo
+                echo "4. Bringing UP any DOWN hci* adapters (needed for ubertooth-scan)..."
+                for dev in $(hciconfig 2>/dev/null | grep -o '^hci[0-9]' | tr -d ':'); do
+                    if hciconfig "$dev" 2>/dev/null | grep -qi DOWN; then
+                        echo "Bringing $dev up (may prompt for password)..."
+                        sudo hciconfig "$dev" up 2>/dev/null || pkexec hciconfig "$dev" up 2>/dev/null || echo "Could not up $dev"
+                    else
+                        echo "$dev already UP or no change needed."
+                    fi
+                done
+                echo
+                echo "5. Final status:"
+                echo "Devices: $(get_device_count)"
+                hciconfig 2>/dev/null || true
+                echo
+                echo "Preparation steps complete. Re-run 'status' or continue."
+                pause
+                ;;
+
+            status)
+                show_status_plain
+                pause
+                ;;
+
+            identify)
+                echo "Blinking LEDs on the device (if present)..."
+                ubertooth-util -I
+                pause
+                ;;
+
+            reset)
+                if whiptail --yesno "Really reset the Ubertooth device?" 10 50; then
+                    ubertooth-util -r
+                    pause
+                fi
+                ;;
+
+            scan)
+                # Check for Ubertooth (the dongle) and UP hci adapter (for inquiry)
+                local udev_count
+                udev_count=$(ubertooth-util -N 2>/dev/null | tr -cd '0-9' || echo 0)
+                [ -z "$udev_count" ] && udev_count=0
+
+                # Robust has_up (UP can be on its own line after the adapter header)
+                local has_up
+                has_up=$(hciconfig 2>/dev/null | grep -i 'UP' || true)
+
+                if [ "$udev_count" -lt 1 ]; then
+                    whiptail --msgbox "No Ubertooth device detected (count=$udev_count).\n\nUbertooth One must be plugged in for ubertooth-scan.\n\nProceeding anyway — scan will likely fail." 10 70
+                fi
+
+                if [ -z "$has_up" ]; then
+                    # Auto attempt bring up in TUI (sudo will prompt right here in the terminal if needed)
+                    local down_hci=""
+                    for d in $(hciconfig 2>/dev/null | grep -o '^hci[0-9]' | tr -d ':'); do
+                        if hciconfig "$d" 2>/dev/null | grep -qi DOWN; then
+                            down_hci="$d"
+                            break
+                        fi
+                    done
+                    if [ -n "$down_hci" ]; then
+                        echo "Adapter $down_hci is DOWN. Attempting to bring it up..."
+                        sudo hciconfig "$down_hci" up 2>/dev/null || pkexec hciconfig "$down_hci" up 2>/dev/null || echo "Could not bring up $down_hci automatically."
+                        echo "Enabling piscan on $down_hci for inquiry scans..."
+                        sudo hciconfig "$down_hci" piscan 2>/dev/null || true
+                        sleep 1
+                        has_up=$(hciconfig 2>/dev/null | grep -i 'UP' || true)
+                    fi
+                fi
+
+                if [ -z "$has_up" ]; then
+                    local hci_state
+                    hci_state=$(hciconfig 2>/dev/null | grep -E '^hci[0-9]' -A 3 | head -8 || echo "no hci found")
+                    whiptail --msgbox "Ubertooth One detected: $udev_count\n\nNo active (UP) Bluetooth adapter detected.\n\nhci state:\n$hci_state\n\nubertooth-scan requires a working BT adapter for inquiry scans + Ubertooth.\nTry: sudo hciconfig hci0 up\n\nProceeding anyway — it will likely error with 'Unable to find hci0'." 14 70
+                fi
+
+                local time
+                time=$(whiptail --inputbox "Scan duration in seconds (default 20):" 10 50 "20" 3>&1 1>&2 2>&3) || time=20
+                local extra=""
+                if whiptail --yesno "Use BlueZ + extended inquiry scan (-s -x)?" 10 60; then
+                    extra="-s -x"
+                fi
+                # Pre-diagnostics + explicit device selection for reliability (same as GUI)
+                echo '=== Pre-scan diagnostics (TUI) ==='
+                hciconfig -a 2>&1 || true
+                echo '---'
+                hcitool dev 2>&1 || true
+                echo '--- Ubertooth devices ---'
+                ubertooth-util -N -v 2>&1 || true
+                echo '--- Starting ubertooth-scan with explicit -b hci0 -U 0 ---'
+                run_long ubertooth-scan -b hci0 -U 0 -t "$time" $extra
+                ;;
+
+            ble-adv)
+                local capfile
+                capfile=$(whiptail --inputbox "PCAPNG capture file (empty = no capture):" 10 60 "" 3>&1 1>&2 2>&3) || capfile=""
+                local cmd=(ubertooth-btle -n)
+                if [ -n "$capfile" ]; then
+                    cmd+=(-r "$capfile")
+                fi
+                run_long "${cmd[@]}"
+                ;;
+
+            ble-follow)
+                local mode
+                mode=$(whiptail --menu "BLE Follow Mode" 15 60 6 \
+                    "adv"     "Advertisements only (no follow)" \
+                    "follow"  "Follow specific connection (enter address)" \
+                    "prom"    "Promiscuous - all active connections" \
+                    3>&1 1>&2 2>&3) || mode="adv"
+
+                local cmd=(ubertooth-btle)
+                local addr
+                case "$mode" in
+                    adv)
+                        cmd+=(-n)
+                        ;;
+                    follow)
+                        addr=$(whiptail --inputbox "Target address (e.g. 22:44:66:88:aa:cc or none):" 10 60 "22:44:66:88:aa:cc" 3>&1 1>&2 2>&3) || addr=""
+                        if [ -n "$addr" ]; then
+                            cmd+=(-f -t "$addr")
+                        else
+                            cmd+=(-f)
+                        fi
+                        ;;
+                    prom)
+                        cmd+=(-p)
+                        ;;
+                esac
+
+                local capfile
+                capfile=$(whiptail --inputbox "Optional PCAPNG file (empty = live only):" 10 60 "" 3>&1 1>&2 2>&3) || capfile=""
+                if [ -n "$capfile" ]; then
+                    cmd+=(-r "$capfile")
+                fi
+
+                run_long "${cmd[@]}"
+                ;;
+
+            classic-rx)
+                local mode
+                mode=$(whiptail --menu "Classic RX mode" 15 60 6 \
+                    "all"   "Sniff all LAPs (discover)" \
+                    "survey" "Survey mode (LAP+UAP discovery, timed)" \
+                    "specific" "Specific LAP (+ optional UAP)" \
+                    3>&1 1>&2 2>&3) || mode="all"
+
+                local cmd=(ubertooth-rx)
+                case "$mode" in
+                    survey)
+                        local secs
+                        secs=$(whiptail --inputbox "Survey time in seconds:" 10 50 "30" 3>&1 1>&2 2>&3) || secs=30
+                        cmd+=(-z -t "$secs")
+                        ;;
+                    specific)
+                        local lap
+                        lap=$(whiptail --inputbox "LAP (6 hex digits, e.g. 446688):" 10 50 "" 3>&1 1>&2 2>&3) || lap=""
+                        if [ -n "$lap" ]; then
+                            cmd+=(-l "$lap")
+                        fi
+                        local uap
+                        uap=$(whiptail --inputbox "UAP (2 hex digits, optional):" 10 50 "" 3>&1 1>&2 2>&3) || uap=""
+                        if [ -n "$uap" ]; then
+                            cmd+=(-u "$uap")
+                        fi
+                        ;;
+                    *)
+                        # all LAPs is default
+                        ;;
+                esac
+
+                local capfile
+                capfile=$(whiptail --inputbox "Optional PCAPNG file:" 10 60 "" 3>&1 1>&2 2>&3) || capfile=""
+                if [ -n "$capfile" ]; then
+                    cmd+=(-r "$capfile")
+                fi
+
+                run_long "${cmd[@]}"
+                ;;
+
+            capture)
+                local captype
+                captype=$(whiptail --menu "Capture Type" 14 60 6 \
+                    "ble"   "BLE (Low Energy) - ubertooth-btle" \
+                    "classic" "Classic Bluetooth - ubertooth-rx / follow" \
+                    3>&1 1>&2 2>&3) || continue
+
+                local capfile
+                capfile=$(whiptail --inputbox "Output file (.pcapng recommended):" 10 60 "/tmp/ubertooth-capture.pcapng" 3>&1 1>&2 2>&3) || capfile="/tmp/ubertooth-capture.pcapng"
+
+                local cmd=()
+                if [ "$captype" = "ble" ]; then
+                    local bmode
+                    bmode=$(whiptail --menu "BLE Capture Mode" 14 60 5 \
+                        "adv" "Advertisements only" \
+                        "follow" "Follow (you will be asked for address)" \
+                        "prom" "Promiscuous" \
+                        3>&1 1>&2 2>&3) || bmode="adv"
+
+                    cmd=(ubertooth-btle)
+                    case "$bmode" in
+                        adv) cmd+=(-n) ;;
+                        follow)
+                            local taddr
+                            taddr=$(whiptail --inputbox "Target BD addr (or leave empty for any):" 10 60 "" 3>&1 1>&2 2>&3) || taddr=""
+                            if [ -n "$taddr" ]; then
+                                cmd+=(-f -t "$taddr")
+                            else
+                                cmd+=(-f)
+                            fi
+                            ;;
+                        prom) cmd+=(-p) ;;
+                    esac
+                else
+                    # classic
+                    cmd=(ubertooth-rx -z)   # default to survey style
+                    local lap
+                    lap=$(whiptail --inputbox "LAP (optional, 6 hex):" 10 50 "" 3>&1 1>&2 2>&3) || lap=""
+                    if [ -n "$lap" ]; then
+                        cmd=(-l "$lap")
+                        local uap
+                        uap=$(whiptail --inputbox "UAP (optional, 2 hex):" 10 50 "" 3>&1 1>&2 2>&3) || uap=""
+                        [ -n "$uap" ] && cmd+=(-u "$uap")
+                    fi
+                fi
+
+                cmd+=(-r "$capfile")
+                run_long "${cmd[@]}"
+                echo "Capture saved to: $capfile"
+                pause
+                ;;
+
+            specan)
+                local lower upper
+                lower=$(whiptail --inputbox "Lower frequency MHz (default 2402):" 10 50 "2402" 3>&1 1>&2 2>&3) || lower=2402
+                upper=$(whiptail --inputbox "Upper frequency MHz (default 2480):" 10 50 "2480" 3>&1 1>&2 2>&3) || upper=2480
+
+                local gnuplot=""
+                if whiptail --yesno "Output for feedgnuplot / 3D (-g or -G)?" 10 55; then
+                    if whiptail --yesno "Use 3D output (-G)?" 8 40; then
+                        gnuplot="-G"
+                    else
+                        gnuplot="-g"
+                    fi
+                fi
+
+                local cmd=(ubertooth-specan -l "$lower" -u "$upper")
+                [ -n "$gnuplot" ] && cmd+=("$gnuplot")
+
+                run_long "${cmd[@]}"
+                ;;
+
+            ledspec)
+                echo "Starting LED spectrum analyzer on the device LEDs..."
+                echo "This is a quick visual on the hardware itself."
+                ubertooth-util -q 200   # reasonable RSSI threshold
+                pause
+                ;;
+
+            afh)
+                local lap uap
+                lap=$(whiptail --inputbox "LAP of target piconet (6 hex digits):" 10 55 "" 3>&1 1>&2 2>&3) || lap=""
+                uap=$(whiptail --inputbox "UAP of target piconet (2 hex digits):" 10 55 "" 3>&1 1>&2 2>&3) || uap=""
+                if [ -z "$lap" ] || [ -z "$uap" ]; then
+                    whiptail --msgbox "Both LAP and UAP are required for AFH." 8 50
+                else
+                    run_cmd ubertooth-afh -l "$lap" -u "$uap"
+                fi
+                ;;
+
+            gui-fix)
+                if whiptail --yesno "Install python3-qtpy + PySide6 packages so ubertooth-specan-ui works?\n\nThis will run: sudo apt install -y python3-qtpy python3-pyside6" 12 70; then
+                    echo "Running apt install (you may be prompted for password)..."
+                    sudo apt update
+                    sudo apt install -y python3-qtpy python3-pyside6
+                    echo "Done. Try 'ubertooth-specan-ui' from a terminal."
+                    pause
+                fi
+                ;;
+
+            custom)
+                local usercmd
+                usercmd=$(whiptail --inputbox "Enter full command (e.g. ubertooth-btle -f -r /tmp/out.pcapng):" 12 70 "ubertooth-util -v" 3>&1 1>&2 2>&3) || continue
+                if [ -n "$usercmd" ]; then
+                    # shellcheck disable=SC2086
+                    run_long $usercmd
+                fi
+                ;;
+
+            quit|*)
+                return 0
+                ;;
+        esac
+    done
+}
+
+# --- Fallback plain menu (if no whiptail) ---
+
+main_menu_plain() {
+    while true; do
+        clear
+        echo -e "${BLUE}=== Ubertooth Menu (plain mode - whiptail not found) ===${NC}"
+        echo "Devices: $(get_device_count)"
+        echo
+        cat <<EOF
+  1) Device status
+  2) Identify (blink LEDs)
+  P) PREPARE Ubertooth (reset + exclusive USB + hci up)  << recommended first
+  3) Classic scan (needs Ubertooth + BT adapter UP)
+  4) BLE advertisements
+  5) BLE follow / promiscuous
+  6) Classic RX/survey
+  7) Spectrum analyzer (text)
+  8) LED spectrum
+  9) Fix GUI deps for specan-ui
+  C) Custom command
+  Q) Quit to shell
+EOF
+        echo
+        read -r -p "Choice: " ch
+        case "$ch" in
+            1) show_status_plain; pause ;;
+            2) ubertooth-util -I; pause ;;
+            p|P) 
+                echo "=== PREPARE ==="
+                ubertooth-util -r || true
+                if [ -x /home/will/bin/sniffer-usb-manager/launch.sh ]; then
+                    (cd /home/will/bin/sniffer-usb-manager && ./launch.sh --ubertooth) || true
+                fi
+                for dev in $(hciconfig 2>/dev/null | grep -o '^hci[0-9]' | tr -d ':'); do
+                    if hciconfig "$dev" 2>/dev/null | grep -qi DOWN; then
+                        sudo hciconfig "$dev" up || true
+                    fi
+                done
+                echo "Devices now: $(get_device_count)"
+                hciconfig 2>/dev/null || true
+                pause ;;
+            3) echo "Note: Classic scan requires hci adapter UP (sudo hciconfig hci0 up)."; run_long ubertooth-scan ;;
+            4) run_long ubertooth-btle -n ;;
+            5) run_long ubertooth-btle -f ;;
+            6) run_long ubertooth-rx -z ;;
+            7) run_long ubertooth-specan ;;
+            8) ubertooth-util -q 200; pause ;;
+            9) sudo apt install -y python3-qtpy python3-pyside6; pause ;;
+            c|C) read -r -p "Command: " usercmd; [ -n "$usercmd" ] && run_long $usercmd ;;
+            q|Q) return 0 ;;
+            *) echo "Invalid choice" ;;
+        esac
+    done
+}
+
+# --- Main entry ---
+
+echo -e "${GREEN}Ubertooth interactive menu starting...${NC}"
+echo
+
+if $have_whiptail; then
+    main_menu_whiptail
+else
+    echo "whiptail not available, using plain menu."
+    main_menu_plain
+fi
+
+echo
+echo -e "${GREEN}Exiting ubertooth-menu. You are now in a normal shell.${NC}"
+echo "You can still run any ubertooth-* commands manually."
+exit 0

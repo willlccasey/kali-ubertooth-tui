@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Ubertooth Terminal Menu
+Comment=Text menu for Ubertooth tools (TUI). Run 'prepare' (or P) first after plugging the dongle to activate exclusive mode + up adapters.
+Exec=/usr/share/kali-menu/exec-in-shell "/home/will/.local/bin/ubertooth-menu"
+Icon=kali-menu
+StartupNotify=false
+Terminal=true
+Type=Application
+Categories=kali-bluetooth
+X-Kali-Package=ubertooth
